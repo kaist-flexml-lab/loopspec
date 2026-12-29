@@ -1,5 +1,3 @@
-"""Native SGLang modeling and weight mapping for Raven checkpoints."""
-
 from copy import copy
 from math import isfinite
 from numbers import Real
@@ -59,8 +57,6 @@ _RAVEN_COMPONENT_MAPPERS = {
 
 
 class MaterializedLlamaDecoderLayer(LlamaDecoderLayer):
-    """Native Llama layer with its deferred residual materialized."""
-
     def forward(self, positions, hidden_states, forward_batch):
         hidden_states, residual = super().forward(
             positions, hidden_states, forward_batch, residual=None
@@ -84,8 +80,27 @@ class RavenRecurrentExecutor(nn.Module):
         return state
 
 
+class RavenInitialState:
+    def __init__(self, std, scale):
+        self.std = std
+        self.scale = scale
+
+    def __call__(self, embedded):
+        # TODO: The extra random draw has little impact on serving performance,
+        # but randn can be replaced with torch.empty: trunc_normal_ or zero_
+        # overwrites every value. This changes RNG consumption, so recheck
+        # seeded reproducibility against the reference before switching.
+        hidden = torch.randn(embedded.shape, device=embedded.device, dtype=embedded.dtype)
+        if self.std > 0:
+            nn.init.trunc_normal_(hidden, mean=0.0, std=self.std, a=-3 * self.std, b=3 * self.std)
+        else:
+            hidden.zero_()
+        if self.scale != 1:
+            hidden.mul_(self.scale)
+        return hidden
+
+
 def _validate_raven_serving_config(config):
-    """Reject test-time noise until native serving implements it."""
     noise = getattr(config, "test_time_noise", 0)
     if (
         isinstance(noise, bool)
@@ -99,35 +114,30 @@ def _validate_raven_serving_config(config):
         )
 
 
-def _raven_decoder_config(config, block_layout):
-    """Map Raven's remote config names to native SGLang decoder fields."""
+def _raven_decoder_config(config):
     native = copy(config)
     native.rms_norm_eps = config.norm_eps
     native.hidden_act = "silu"
     native.attention_bias = bool(config.bias)
-    if block_layout == "olmo_post":
-        rope_parameters = dict(
-            getattr(config, "rope_parameters", None) or {}
-        )
-        rope_theta = rope_parameters.get("rope_theta")
-        if rope_theta is None:
-            rope_theta = getattr(config, "rope_theta", None)
-        if rope_theta is None:
-            rope_theta = getattr(config, "rope_base", None)
-        if rope_theta is None:
-            raise ValueError("OLMo-layout Raven config requires a RoPE base")
-        rope_parameters.setdefault("rope_theta", float(rope_theta))
-        rope_parameters.setdefault("rope_type", "default")
-        native.rope_parameters = rope_parameters
-        native.rope_scaling = dict(
-            getattr(config, "rope_scaling", None) or rope_parameters
-        )
     return native
+
+
+def raven_block_layout(config):
+    # TODO: Replace this checkpoint-specific heuristic with explicit layout
+    # metadata. The released Raven configs call both the Llama pre-norm and
+    # OLMo2 post-norm implementations "SandwichBlock" and do not identify
+    # which implementation they contain; head_dim only happens to distinguish
+    # the currently supported checkpoints.
+    # "olmo_post": OLMo2-based Raven; normalize attention/MLP outputs before
+    # adding each residual: x = x + norm_1(attn(x)); x = x + norm_2(mlp(x)).
+    # "raven_pre": Llama/TinyLlama-based Raven; normalize attention/MLP inputs:
+    # x = x + attn(norm_1(x)); x = x + mlp(norm_2(x)).
+    return "olmo_post" if config.head_dim == 128 else "raven_pre"
 
 
 def build_raven(config, block_layout, quant_config, prefix):
     _validate_raven_serving_config(config)
-    native = _raven_decoder_config(config, block_layout)
+    native = _raven_decoder_config(config)
     block_class = (
         MaterializedLlamaDecoderLayer
         if block_layout == "raven_pre"
@@ -155,7 +165,8 @@ def build_raven(config, block_layout, quant_config, prefix):
         embed_tokens,
         blocks(config.n_layers_in_prelude, "pre"),
         embed_scale=float(config.init_values["embed_scale"]),
-        init_std=float(config.init_values["std"]),
+        inject_input=True,
+        initial_state=RavenInitialState(float(config.init_values["std"]), float(config.init_values["embed_scale"])),
     )
     recurrent = RavenRecurrentExecutor(
         ColumnParallelLinear(

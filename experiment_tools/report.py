@@ -1,5 +1,3 @@
-"""Render parsed experiment results as Markdown tables."""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -91,7 +89,6 @@ def split_tables(
     dict[AccuracyKey, dict[str, Any]],
     dict[MainKey, dict[str, Any]],
 ]:
-    """Classify runs and reject every ambiguous output cell."""
     accuracy: dict[AccuracyKey, dict[str, Any]] = {}
     main: dict[MainKey, dict[str, Any]] = {}
     for row in rows:
@@ -268,7 +265,6 @@ def markdown(rows: list[dict[str, Any]]) -> str:
 
 
 def report_for_root(results_root: Path) -> str:
-    """Return the Markdown report for every completed result below a root."""
     rows: list[dict[str, Any]] = []
     for result in sorted(results_root.rglob("results_*.json")):
         rows.extend(parse_results(result))

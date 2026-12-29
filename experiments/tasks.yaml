@@ -53,33 +53,10 @@ bbh: # non-thinking models, 3-shot, exact_match (get-answer)
   num_fewshot: 3
   eval_seed: 1234
 
-mmlu-pro: # non-thinking models, 5-shot, exact_match (custom-extract)
-  lm_eval_task: mmlu_pro
-  max_gen_toks: 2048
-  max_length: 8192
-  num_fewshot: 5
-  eval_seed: 1234
-
-humaneval: # non-thinking-models, custom prompt 0-shot, pass@1
-  lm_eval_task: humaneval_custom
-  max_gen_toks: 1024
-  max_length: 2048
-  num_fewshot: 0
-  eval_seed: 1234
-  confirm_run_unsafe_code: true
-
 humaneval-plus: # non-thinking-models, custom prompt 0-shot, pass@1
   lm_eval_task: humaneval_plus_custom
   max_gen_toks: 1024
   max_length: 2048
-  num_fewshot: 0
-  eval_seed: 1234
-  confirm_run_unsafe_code: true
-
-mbpp: # non-thinking-models, custom prompt 0-shot, pass@1
-  lm_eval_task: mbpp_custom
-  max_gen_toks: 1024
-  max_length: 4096
   num_fewshot: 0
   eval_seed: 1234
   confirm_run_unsafe_code: true

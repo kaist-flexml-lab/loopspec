@@ -8,6 +8,8 @@ services:
     volumes:
       - ./models:/app/models:ro
       - model-cache:/root/.cache
+    environment:
+      SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION: "false"
     shm_size: 16gb
     healthcheck:
       test:
@@ -15,7 +17,7 @@ services:
         - curl
         - --fail
         - --silent
-        - http://127.0.0.1:30000/model_info
+        - http://127.0.0.1:30000/health
       interval: 2s
       timeout: 2s
       retries: 300

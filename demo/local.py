@@ -1,7 +1,3 @@
-"""Run the streaming server and terminal client as one local command."""
-
-from __future__ import annotations
-
 import argparse
 import os
 import signal

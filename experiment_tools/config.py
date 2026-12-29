@@ -1,7 +1,4 @@
-"""Load experiment YAML into validated execution jobs."""
-
-from __future__ import annotations
-
+import json
 import math
 import re
 from collections.abc import Mapping
@@ -12,12 +9,9 @@ from typing import Any
 import yaml
 
 NAMED_STRATEGIES = {"baseline"}
-# LoopSpec configuration keys name the proposal depths directly: "K" or "K:D".
 LOOPSPEC_CONFIGURATION = re.compile(r"([1-9]\d*)(?::([1-9]\d*))?")
 GpuId = int | str
 
-
-# Configuration model
 
 @dataclass(frozen=True, slots=True)
 class Task:
@@ -34,7 +28,6 @@ class Task:
 
 @dataclass(frozen=True, slots=True)
 class DecodingPolicy:
-    """Resolved decoding policy used by generation jobs."""
 
     do_sample: bool
     temperature: float
@@ -73,8 +66,9 @@ class Job:
     strategy: str
     task: Task
     sampling: Sampling
-    loopspec_first: int | None = None
-    loopspec_second: int | None = None
+    first_depth: int | None = None
+    second_depth: int | None = None
+    recurrences: int | None = None
 
     @property
     def model_path(self) -> str:
@@ -85,13 +79,23 @@ class Job:
         return self.strategy == "loopspec"
 
     @property
+    def model_override(self) -> str:
+        if self.recurrences is None:
+            return "{}"
+        from plugins.recurrent_models.configs import RECURRENCE_KEYS
+
+        model_type = json.loads((Path(self.model_path) / "config.json").read_text())["model_type"]
+        return json.dumps({RECURRENCE_KEYS[model_type]: self.recurrences})
+
+    @property
     def result_name(self) -> str:
         configuration = self.strategy
         if self.uses_loopspec:
-            configuration = f"k{self.loopspec_first}"
-            if self.loopspec_second is not None:
-                configuration += f"-d{self.loopspec_second}"
-        return f"{configuration}_{self.sampling.alias}"
+            configuration = f"d{self.first_depth}"
+            if self.second_depth is not None:
+                configuration += f"-{self.second_depth}"
+        name = f"{configuration}_{self.sampling.alias}"
+        return name if self.recurrences is None else f"{name}_r{self.recurrences}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,12 +108,12 @@ class Experiment:
     timeout: int
     results_root: Path
     jobs: tuple[Job, ...]
+    disable_radix_cache: bool = True
+    attention_backend: str = "triton"
 
     def result_directory(self, job: Job) -> Path:
         return self.results_root / job.model / job.task.alias / job.result_name
 
-
-# YAML loading and validation
 
 def _validated_int(
     name: str,
@@ -221,6 +225,9 @@ def _read_jobs(
     jobs = []
     for model, model_values in models.items():
         model = _validated_path_alias("model names", model)
+        recurrences = model_values.get("recurrences")
+        if recurrences is not None:
+            _validated_int(f"{model} recurrences", recurrences, minimum=1)
         for raw_configuration, raw_config in model_values["configs"].items():
             configuration = str(raw_configuration)
             loopspec = LOOPSPEC_CONFIGURATION.fullmatch(configuration)
@@ -232,22 +239,14 @@ def _read_jobs(
                 raise ValueError(f"{configuration} config must be a mapping")
             options = dict(raw_config)
             sampling_configs = options.pop("sampling")
-            job_options = {}
+            job_options = {"recurrences": recurrences}
 
             if loopspec is not None:
                 strategy = "loopspec"
-                first = int(loopspec.group(1))
-                second = loopspec.group(2)
-                job_options["loopspec_first"] = first
+                first, second = loopspec.groups()
+                job_options["first_depth"] = int(first)
                 if second is not None:
-                    second = int(second)
-                    if second <= first or second % first:
-                        raise ValueError(
-                            f"invalid configuration: {configuration}: the "
-                            "second depth must be a multiple of the first "
-                            "depth and greater than it"
-                        )
-                    job_options["loopspec_second"] = second
+                    job_options["second_depth"] = int(second)
             else:
                 strategy = "baseline"
 
@@ -259,12 +258,11 @@ def _read_jobs(
                 for task_alias in sampling_values["tasks"]:
                     if task_alias not in tasks:
                         raise ValueError(f"unknown task: {task_alias}")
-                    task = tasks[task_alias]
                     jobs.append(
                         Job(
                             model=model,
                             strategy=strategy,
-                            task=task,
+                            task=tasks[task_alias],
                             sampling=sampling,
                             **job_options,
                         )
@@ -295,7 +293,6 @@ def _validated_gpus(values: Any) -> tuple[GpuId, ...]:
 
 
 def load_experiment(path: Path) -> Experiment:
-    """Read and validate one experiment YAML file."""
     data = yaml.safe_load(path.read_text())
     expected = {
         "gpus",
@@ -307,6 +304,8 @@ def load_experiment(path: Path) -> Experiment:
         "tasks",
         "results_root",
         "models",
+        "disable_radix_cache",
+        "attention_backend",
     }
     if set(data) - expected:
         raise ValueError("unknown experiment options")
@@ -329,15 +328,6 @@ def load_experiment(path: Path) -> Experiment:
         minimum=1,
     )
     timeout = _validated_int("timeout", data["timeout"], minimum=1)
-    loopspec = any(job.uses_loopspec for job in jobs)
-    if loopspec and (
-        max_running_requests != 1
-        or num_concurrent != 1
-    ):
-        raise ValueError(
-            "LoopSpec experiments require max_running_requests and "
-            "num_concurrent to be 1"
-        )
 
     server_seed = _validated_int(
         "server_seed",
@@ -352,6 +342,13 @@ def load_experiment(path: Path) -> Experiment:
         or not 0 < memory_fraction <= 1
     ):
         raise ValueError("memory_fraction must be finite and in (0, 1]")
+
+    disable_radix_cache = data.get("disable_radix_cache", True)
+    if type(disable_radix_cache) is not bool:
+        raise ValueError("disable_radix_cache must be true or false")
+    attention_backend = data.get("attention_backend", "triton")
+    if not isinstance(attention_backend, str) or not attention_backend:
+        raise ValueError("attention_backend must be an SGLang attention backend name")
 
     results_root = Path(data["results_root"])
     if results_root.is_absolute() or ".." in results_root.parts:
@@ -371,4 +368,6 @@ def load_experiment(path: Path) -> Experiment:
         timeout=timeout,
         results_root=results_root,
         jobs=jobs,
+        disable_radix_cache=disable_radix_cache,
+        attention_backend=attention_backend,
     )

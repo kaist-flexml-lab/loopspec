@@ -1,10 +1,7 @@
 #!/usr/bin/env -S uv run --locked
-"""Parse lm-eval results and serving metrics into report rows."""
-
 from __future__ import annotations
 
 import json
-import logging
 import math
 import re
 from pathlib import Path
@@ -22,53 +19,24 @@ METRIC_PRIORITY = (
     "f1",
 )
 METRICS_RE = re.compile(r"generation_metrics\s+(\{.*\})$")
-logger = logging.getLogger(__name__)
-
-MODEL_FULL_DEPTHS = (
-    ("Ouro-", 4),
-    ("Recurrent-", 32),
-)
+SCHEDULE_RE = re.compile(r"LoopSpec: R=(\d+) d1=(\d+) d2=(\d+|None) ")
+LOOPSPEC_FIELDS = ("pipeline_cycles", "first_accept", "second_accept", "second_reject")
 
 
 class ParseError(ValueError):
-    """A result set cannot be represented by the requested tables."""
+    pass
 
 
-def result_layout(
-    directory: Path,
-) -> tuple[str, str, str, str] | None:
-    """Parse an experiment result directory name.
-
-    LoopSpec names are either "k{K}-d{D}" (current: D is the second
-    proposal depth) or "k{K}-x{X}" (legacy: X is the multiplier, so the
-    second proposal depth is K*X). Both resolve to proposal depths.
-    """
-    match = re.fullmatch(
-        r"(baseline|k\d+(?:-[xd]\d+)?)"
-        r"(?:_gate-(?:always|decrease|stochastic)"
-        r"_proposal-(?:residual|masked-q2))?_(.+)",
-        directory.name,
-    )
-    if match:
-        config, sampling = match.groups()
-        decoding = "greedy" if sampling == "greedy" else "sampling"
-        if config == "baseline":
-            return "—", "—", decoding, sampling
-        loopspec = re.fullmatch(r"k(\d+)(?:-([xd])(\d+))?", config)
-        assert loopspec is not None
-        first, kind, value = loopspec.groups()
-        if kind is None:
-            second = "—"
-        elif kind == "d":
-            second = value
-        else:
-            second = str(int(first) * int(value))
-        return first, second, decoding, sampling
-    return None
+def result_layout(directory: Path) -> tuple[str, str, str, str, str | None] | None:
+    match = re.fullmatch(r"(?:baseline|d(\d+)(?:-(\d+))?)_(.+?)(?:_r(\d+))?", directory.name)
+    if match is None:
+        return None
+    first, second, sampling, recurrences = match.groups()
+    decoding = "greedy" if sampling == "greedy" else "sampling"
+    return first or "—", second or "—", decoding, sampling, recurrences
 
 
 def sampling_label(sampling: str) -> str:
-    """Format a result-directory sampling name for the report."""
     if sampling == "greedy":
         return "greedy"
     match = re.fullmatch(r"t([^_]+)_p(.+)", sampling)
@@ -103,84 +71,34 @@ class GenerationMetrics(list[dict[str, Any]]):
     def _valid(metric: Any) -> bool:
         if not isinstance(metric, dict):
             return False
-        decode_tokens = metric.get("decode_tokens")
-        decode_seconds = metric.get("decode_seconds")
+        tokens, seconds = metric.get("decode_tokens"), metric.get("decode_seconds")
         if not (
-            type(decode_tokens) is int
-            and decode_tokens >= 0
-            and isinstance(decode_seconds, (int, float))
-            and not isinstance(decode_seconds, bool)
-            and math.isfinite(decode_seconds)
-            and decode_seconds >= 0
+            type(tokens) is int
+            and tokens >= 0
+            and type(seconds) in (int, float)
+            and math.isfinite(seconds)
+            and seconds >= 0
         ):
             return False
-
-        rejection_fields = (
-            "first_accept",
-            "first_reject",
-            "second_skip",
-            "second_accept",
-            "second_reject",
+        values = [metric.get(name) for name in LOOPSPEC_FIELDS]
+        if all(value is None for value in values):
+            return True
+        return (
+            all(type(value) is int and value >= 0 for value in values)
+            and metric["first_accept"] <= tokens
+            and metric["second_accept"] + metric["second_reject"] <= tokens - metric["first_accept"]
         )
-        rejection_values = [metric.get(name) for name in rejection_fields]
-        if any(value is not None for value in rejection_values):
-            if not all(
-                type(value) is int and value >= 0
-                for value in rejection_values
-            ):
-                return False
-            if (
-                decode_tokens
-                != metric["first_accept"] + metric["first_reject"]
-                or metric["second_skip"]
-                + metric["second_accept"]
-                + metric["second_reject"]
-                != metric["first_reject"]
-            ):
-                return False
-
-        return True
 
     @classmethod
-    def from_log(
-        cls,
-        log: Path,
-        *,
-        expected_generations: int,
-    ) -> GenerationMetrics:
-        lines = log.read_text(errors="replace").splitlines()
+    def from_log(cls, log: Path) -> GenerationMetrics:
         metrics = cls()
-        for line_number, line in enumerate(lines, 1):
-            if "generation_metrics" not in line:
-                continue
+        lines = [line for line in log.read_text(errors="replace").splitlines() if "generation_metrics" in line]
+        for line in lines[1:]:
             match = METRICS_RE.search(line)
-            if not match:
-                raise ParseError(
-                    f"{log}:{line_number}: malformed generation metrics"
-                )
-            try:
-                value = json.loads(match.group(1))
-            except json.JSONDecodeError as error:
-                raise ParseError(
-                    f"{log}:{line_number}: malformed generation metrics"
-                ) from error
+            value = json.loads(match.group(1)) if match else None
             if not cls._valid(value):
-                raise ParseError(
-                    f"{log}:{line_number}: invalid generation metrics"
-                )
+                raise ParseError(f"{log}: invalid generation metrics: {line}")
             metrics.append(value)
-        # SGLang's startup warmup generates eight tokens; decode metrics omit
-        # the first. Its log can arrive before or after the HTTP ready message.
-        if (
-            len(metrics) == expected_generations + 1
-            and metrics[0]["decode_tokens"] == 7
-        ):
-            del metrics[0]
-        if len(metrics) != expected_generations:
-            raise ParseError(
-                f"{log}: expected {expected_generations} generations, "
-                f"found {len(metrics)}"
-            )
         return metrics
 
     def total(self, name: str) -> float:
@@ -193,73 +111,44 @@ class GenerationMetrics(list[dict[str, Any]]):
             )
         )
 
-    def cycle_metric(
-        self,
-        first_depth: int,
-        second_depth: int,
-        full_depth: int,
-    ) -> int:
-        """Estimate recurrent work from endpoint rejection counts."""
-        token_count = int(self.total("decode_tokens"))
-        first_rejected = int(self.total("first_reject"))
-        final_rejected = int(
-            self.total("second_skip") + self.total("second_reject")
-        )
+    def cycle_metric(self, first_depth: int, second_depth: int, full_depth: int) -> int:
+        tokens = int(self.total("decode_tokens"))
+        first_rejected = tokens - int(self.total("first_accept"))
+        final_rejected = first_rejected - int(self.total("second_accept"))
         return (
-            token_count * first_depth
+            tokens * first_depth
             + first_rejected * (second_depth - first_depth)
             + final_rejected * (full_depth - second_depth)
         )
 
-    def cycle_accept_length(
-        self,
-        first_depth: int,
-        second_depth: int,
-        full_depth: int,
-    ) -> float | None:
+    def cycle_accept_length(self, first_depth: int, second_depth: int, full_depth: int) -> float | None:
         cycles = self.cycle_metric(first_depth, second_depth, full_depth)
         if cycles <= 0:
             return None
         return full_depth * self.total("decode_tokens") / cycles
 
     def summary(self) -> dict[str, str]:
-        decode_seconds = self.total("decode_seconds")
-        tok_s = (
-            self.total("decode_tokens") / decode_seconds
-            if decode_seconds
-            else None
-        )
+        tokens = self.total("decode_tokens")
+        seconds = self.total("decode_seconds")
         first_accepted = self.total("first_accept")
-        first_rejected = self.total("first_reject")
-        verified = first_accepted + first_rejected
-        second_skipped = self.total("second_skip")
         second_accepted = self.total("second_accept")
         second_rejected = self.total("second_reject")
+        first_rejected = tokens - first_accepted
+        second_skipped = first_rejected - second_accepted - second_rejected
+        loopspec = any("first_accept" in metric for metric in self)
+        ratio = lambda part, whole: percent(part / whole if loopspec and whole else None)
         return {
-            "tok_s": number(tok_s),
-            "first_rejection": percent(
-                first_rejected / verified if verified else None
-            ),
-            "second_skip": percent(
-                second_skipped / first_rejected if first_rejected else None
-            ),
-            "second_acceptance": percent(
-                second_accepted / first_rejected if first_rejected else None
-            ),
-            "second_rejection": percent(
-                second_rejected / first_rejected if first_rejected else None
-            ),
-            "final_rejection": percent(
-                (second_skipped + second_rejected) / verified
-                if verified
-                else None
-            ),
+            "tok_s": number(tokens / seconds if seconds else None),
+            "first_rejection": ratio(first_rejected, tokens),
+            "second_skip": ratio(second_skipped, first_rejected),
+            "second_acceptance": ratio(second_accepted, first_rejected),
+            "second_rejection": ratio(second_rejected, first_rejected),
+            "final_rejection": ratio(second_skipped + second_rejected, tokens),
             "accept_len": "—",
         }
 
 
 def primary_metric(values: dict[str, Any]) -> tuple[str, Any] | None:
-    """Select the most useful non-stderr metric from one task summary."""
     numeric = {
         key: value
         for key, value in values.items()
@@ -276,7 +165,6 @@ def primary_metric(values: dict[str, Any]) -> tuple[str, Any] | None:
 
 
 def task_summaries(payload: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
-    """Return aggregate groups and independent tasks, but not group subtasks."""
     results = payload.get("results", {})
     groups = payload.get("groups", {})
     group_subtasks = payload.get("group_subtasks", {})
@@ -315,7 +203,6 @@ def aggregate_metric(
     summaries: list[tuple[str, dict[str, Any]]],
     result: Path,
 ) -> tuple[float, int]:
-    """Combine one task alias's independent lm-eval summaries by sample count."""
     selected: list[tuple[str, float, int]] = []
     for _, values in summaries:
         metric = primary_metric(values)
@@ -351,31 +238,18 @@ def aggregate_metric(
 
 
 def matching_server_log(result: Path) -> Path:
-    logs = sorted(result.parent.glob("server_*.log"))
     marker = f"pipelined_result={result.name}"
-    matching_runs = [
+    runs = [
         log.stem.removeprefix("lm_eval_")
         for log in result.parent.glob("lm_eval_*.log")
         if marker in log.read_text(errors="replace")
     ]
-    if len(matching_runs) == 1:
-        server_log = result.with_name(f"server_{matching_runs[0]}.log")
-        if server_log.is_file():
-            return server_log
+    if len(runs) != 1:
+        raise ParseError(f"{result}: expected one lm-eval log with {marker}, found {len(runs)}")
+    server_log = result.with_name(f"server_{runs[0]}.log")
+    if not server_log.is_file():
         raise ParseError(f"{result}: missing {server_log.name}")
-    if len(matching_runs) > 1:
-        raise ParseError(f"{result}: multiple lm-eval logs claim this result")
-    if len(logs) == 1:
-        logger.warning(
-            "%s: no lm-eval result hint; using the only server log %s",
-            result,
-            logs[0].name,
-        )
-        return logs[0]
-    raise ParseError(
-        f"{result}: expected one server log without an lm-eval result hint, "
-        f"found {len(logs)}"
-    )
+    return server_log
 
 
 def result_concurrency(payload: dict[str, Any]) -> int | None:
@@ -393,37 +267,12 @@ def result_concurrency(payload: dict[str, Any]) -> int | None:
     return None
 
 
-def model_full_depth(model: str) -> int | None:
-    for prefix, depth in MODEL_FULL_DEPTHS:
-        if model.startswith(prefix):
-            return depth
-    return None
-
-
-def cycle_depths(
-    model: str,
-    first: str,
-    second: str,
-) -> tuple[int, int, int] | None:
-    full_depth = model_full_depth(model)
-    if full_depth is None:
+def loopspec_depths(server_log: Path) -> tuple[int, int, int] | None:
+    match = SCHEDULE_RE.search(server_log.read_text(errors="replace"))
+    if match is None:
         return None
-    if first == "—":
-        return None
-    try:
-        first_depth = int(first)
-    except (TypeError, ValueError):
-        return None
-    if second == "—":
-        second_depth = full_depth
-    else:
-        try:
-            second_depth = int(second)
-        except (TypeError, ValueError):
-            return None
-    if not 0 < first_depth < second_depth <= full_depth:
-        return None
-    return first_depth, second_depth, full_depth
+    full, first, second = match.groups()
+    return int(first), int(full) if second == "None" else int(second), int(full)
 
 
 def parse_results(result: Path) -> list[dict[str, Any]]:
@@ -437,26 +286,24 @@ def parse_results(result: Path) -> list[dict[str, Any]]:
     layout = result_layout(result.parent)
     if layout is None:
         return []
-    first, second, decoding, sampling = layout
+    first, second, decoding, sampling, recurrences = layout
     score, samples = aggregate_metric(summaries, result)
-    metrics = GenerationMetrics.from_log(
-        matching_server_log(result),
-        expected_generations=samples,
-    )
+    server_log = matching_server_log(result)
+    metrics = GenerationMetrics.from_log(server_log)
+    if len(metrics) != samples:
+        raise ParseError(f"{server_log}: expected {samples} generations, found {len(metrics)}")
     speed = metrics.summary()
-    depths = cycle_depths(
-        result.parent.parent.parent.name,
-        first,
-        second,
-    )
+    depths = loopspec_depths(server_log)
+    named = None if first == "—" else (int(first), None if second == "—" else int(second))
+    ran = None if depths is None else (depths[0], None if depths[1] == depths[2] else depths[1])
+    if named != ran:
+        raise ParseError(f"{result}: directory names d1/d2 {named} but {server_log.name} ran {ran}")
     if depths is not None:
-        speed["accept_len"] = number(
-            metrics.cycle_accept_length(*depths)
-        )
+        speed["accept_len"] = number(metrics.cycle_accept_length(*depths))
     return [
         {
             "source": result,
-            "model": result.parent.parent.parent.name,
+            "model": result.parent.parent.parent.name + ("" if recurrences is None else f" (R={recurrences})"),
             "benchmark": result.parent.parent.name,
             "first": first,
             "second": second,

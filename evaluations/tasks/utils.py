@@ -1,5 +1,3 @@
-"""Code scoring helpers for the custom lm-eval tasks."""
-
 from lm_eval.tasks.mbpp.utils import pass_at_k
 
 

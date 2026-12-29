@@ -1,5 +1,3 @@
-"""Run lm-eval with the compatibility and token-trace patches used here."""
-
 from __future__ import annotations
 
 import argparse
@@ -22,7 +20,6 @@ _write_lock = threading.Lock()
 
 
 def install_config_independent_tokenizer_loading() -> None:
-    """Load a tokenizer without importing the target's custom model config."""
     from transformers import AutoTokenizer, PreTrainedConfig
 
     current_loader = AutoTokenizer.from_pretrained
@@ -35,7 +32,6 @@ def install_config_independent_tokenizer_loading() -> None:
 
 
 def install_enable_thinking_support(enable_thinking: bool) -> None:
-    """Pass enable_thinking from lm-eval to the tokenizer chat template."""
     from lm_eval.models.api_models import TemplateAPI
 
     def apply_chat_template(self, chat_history, add_generation_prompt=True):
@@ -89,7 +85,6 @@ def _append_records(
 
 
 def install_token_trace(path: Path) -> None:
-    """Patch lm-eval's SGLang adapter to preserve exact request/response IDs."""
     from lm_eval.models.sglang_generate_API import SGLANGGENERATEAPI
 
     path.parent.mkdir(parents=True, exist_ok=True)

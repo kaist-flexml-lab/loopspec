@@ -1,7 +1,3 @@
-"""Interactive OpenAI-compatible streaming client for the demo server."""
-
-from __future__ import annotations
-
 import argparse
 import json
 import sys
@@ -36,7 +32,6 @@ def consume_stream(
     *,
     output: IO[str],
 ) -> StreamResult:
-    """Print native SGLang SSE deltas and return final server metrics."""
 
     previous_text = ""
     final_meta: dict | None = None

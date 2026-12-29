@@ -1,10 +1,7 @@
-"""Launch the configured demo server."""
-
-from __future__ import annotations
-
 import argparse
 import os
 import sys
+from pathlib import Path
 
 from .config import DEFAULT_CONFIG, load_config, server_arguments
 
@@ -21,13 +18,8 @@ def main() -> None:
         f"config={config.active_configuration} gpu={config.gpu}",
         flush=True,
     )
-    command = [
-        sys.executable,
-        "-m",
-        "sglang_recurrent.server",
-        *server_arguments(config),
-    ]
-    os.execv(sys.executable, command)
+    sglang = str(Path(sys.executable).with_name("sglang"))
+    os.execv(sglang, [sglang, "serve", *server_arguments(config)])
 
 
 if __name__ == "__main__":

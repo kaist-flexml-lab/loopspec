@@ -1,10 +1,4 @@
 #!/usr/bin/env -S uv run --locked
-"""Run the jobs in an experiment YAML file.
-
-Each worker takes the next available job, starts a dedicated SGLang server,
-runs lm-eval, saves the logs and artifacts, and stops that server.
-"""
-
 from __future__ import annotations
 
 import os
@@ -25,8 +19,6 @@ from experiment_tools.config import (
     Job,
 )
 
-# Service arguments and Compose configuration
-
 
 def server_arguments(experiment: Experiment, job: Job) -> list[str]:
     arguments = [
@@ -38,13 +30,32 @@ def server_arguments(experiment: Experiment, job: Job) -> list[str]:
         str(experiment.server_seed),
         "--max-running-requests",
         str(experiment.max_running_requests),
+        "--cuda-graph-max-bs",
+        str(experiment.max_running_requests),
+        "--chunked-prefill-size",
+        "-1",
+        "--max-prefill-tokens",
+        str(max(16384, job.task.max_length)),
+        "--host",
+        "0.0.0.0",
+        "--dtype",
+        "bfloat16",
+        "--trust-remote-code",
+        "--attention-backend",
+        experiment.attention_backend,
+        "--context-length",
+        str(job.task.max_length),
     ]
+    if experiment.disable_radix_cache:
+        arguments.append("--disable-radix-cache")
+    if job.recurrences is not None:
+        arguments += ["--json-model-override-args", job.model_override]
     if not job.uses_loopspec:
         return arguments
 
-    arguments += ["--loopspec", "--first", str(job.loopspec_first)]
-    if job.loopspec_second is not None:
-        arguments += ["--second", str(job.loopspec_second)]
+    arguments += ["--speculative-algorithm", "LOOPSPEC", "--first-depth", str(job.first_depth)]
+    if job.second_depth is not None:
+        arguments += ["--second-depth", str(job.second_depth)]
     return arguments
 
 
@@ -112,7 +123,6 @@ def write_compose_override(
     gpu: GpuId,
     generation_tokens: Path,
 ) -> Path:
-    """Write the Compose fragment for one complete job."""
     sglang = {
         "command": server_arguments(experiment, job),
         "gpus": [
@@ -145,11 +155,8 @@ def write_compose_override(
     return Path(file.name)
 
 
-# One lm-eval invocation
-
 @dataclass(frozen=True, slots=True)
 class RunArtifacts:
-    """Artifact namespace owned by one lm-eval invocation."""
 
     output: Path
     timestamp: str
@@ -181,15 +188,12 @@ class RunArtifacts:
         )
 
 
-# Job and GPU scheduling
-
 def run_job(
     experiment: Experiment,
     job_index: int,
     job: Job,
     gpu: GpuId,
 ) -> bool:
-    """Run one job as a self-contained Compose project."""
     files = RunArtifacts.create(experiment, job)
     project = f"pipelined-{os.getpid()}-{job_index}"
     override = write_compose_override(
@@ -235,6 +239,13 @@ def run_job(
                     f"{started.returncode}{suffix}"
                 )
                 print(f"[experiment] {execution_error}", flush=True)
+                with files.server_log.open("w") as log:
+                    subprocess.run(
+                        [*compose, "logs", "--no-color", "--no-log-prefix", "--timestamps", "sglang"],
+                        stdout=log,
+                        stderr=subprocess.STDOUT,
+                        check=False,
+                    )
             else:
                 for service, log_path in (
                     ("lm-eval", files.lm_eval_log),
@@ -321,7 +332,6 @@ def run_gpu_jobs(
     gpu: GpuId,
     jobs: Queue[tuple[int, Job]],
 ) -> bool:
-    """Take the next job whenever this GPU becomes available."""
     while True:
         try:
             job_index, job = jobs.get_nowait()
@@ -334,7 +344,6 @@ def run_gpu_jobs(
 def run_loaded_experiment(
     experiment: Experiment,
 ) -> int:
-    """Build prerequisites and execute one already-validated experiment."""
 
     print(
         f"[experiment] {len(experiment.jobs)} jobs "

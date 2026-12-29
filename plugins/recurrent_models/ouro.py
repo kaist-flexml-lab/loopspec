@@ -1,9 +1,6 @@
-"""Native SGLang modeling and weight mapping for Ouro checkpoints."""
-
 from torch import nn
 
 from sglang.srt.layers.layernorm import RMSNorm
-from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -20,7 +17,6 @@ _OURO_ROOT_MAPPER = WeightsMapper(
     orig_to_new_prefix={
         "model.embed_tokens.weight": "pre_executor.embed_tokens.weight",
         "model.norm.weight": "recurrent_executor.step_norm.weight",
-        "model.early_exit_gate.": "recurrent_executor.early_exit_gate.",
         "model.layers.": "recurrent_executor.blocks.",
         "lm_head.weight": "post_executor.lm_head.weight",
     }
@@ -35,11 +31,7 @@ _OURO_NORM_MAPPER = WeightsMapper(
 
 
 class OuroDecoderLayer(Gemma2DecoderLayer):
-    """Ouro components with SGLang's complete Gemma2 residual flow."""
-
     def __init__(self, config, layer_id, quant_config, prefix):
-        # Ouro shares Gemma2's residual flow, not its attention, GELU MLP, or
-        # normalization parameters, so initialize only the common Module base.
         nn.Module.__init__(self)
         self.self_attn = LlamaAttention(
             config=config,
@@ -83,12 +75,10 @@ class OuroDecoderLayer(Gemma2DecoderLayer):
 
 
 class OuroRecurrentExecutor(nn.Module):
-    def __init__(self, blocks, step_norm, early_exit_gate):
+    def __init__(self, blocks, step_norm):
         super().__init__()
         self.blocks = blocks
         self.step_norm = step_norm
-        # Fixed-depth serving retains but never evaluates this checkpoint head.
-        self.early_exit_gate = early_exit_gate
 
     def forward(self, state, forward_batch):
         hidden = state.hidden
@@ -116,13 +106,6 @@ def build_ouro(config, quant_config, prefix):
             for index in range(config.num_hidden_layers)
         ),
         RMSNorm(config.hidden_size, eps=config.rms_norm_eps),
-        ReplicatedLinear(
-            config.hidden_size,
-            1,
-            bias=True,
-            quant_config=quant_config,
-            prefix=add_prefix("early_exit_gate", prefix),
-        ),
     )
     lm_head = ParallelLMHead(
         config.vocab_size,
@@ -136,7 +119,12 @@ def build_ouro(config, quant_config, prefix):
     return PreExecutor(embed_tokens, nn.ModuleList()), recurrent, post
 
 
+_OURO_UNUSED_PREFIXES = ("model.early_exit_gate.",)
+
+
 def map_ouro_weight(name):
+    if name.startswith(_OURO_UNUSED_PREFIXES):
+        return "", None
     target = _OURO_ROOT_MAPPER.apply_list([name])[0]
     if target == name:
         return None, None

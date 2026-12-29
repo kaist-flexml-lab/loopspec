@@ -1,5 +1,3 @@
-"""Run experiments and report their results."""
-
 import argparse
 from pathlib import Path
 

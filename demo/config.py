@@ -1,7 +1,3 @@
-"""Load and validate the streaming demo configuration."""
-
-from __future__ import annotations
-
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,8 +13,8 @@ DEFAULT_CONFIG = Path(__file__).with_name("config.yaml")
 class StrategyConfig:
     name: str
     mode: str
-    first: int | None = None
-    second: int | None = None
+    first_depth: int | None = None
+    second_depth: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,6 +24,7 @@ class ModelConfig:
     chat: bool
     enable_thinking: bool
     configurations: Mapping[str, StrategyConfig]
+    recurrences: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,8 +98,8 @@ def _read_strategy(name: str, raw: Any) -> StrategyConfig:
         values,
         {
             "mode",
-            "first",
-            "second",
+            "first_depth",
+            "second_depth",
         },
     )
     mode = values.get("mode")
@@ -116,27 +113,26 @@ def _read_strategy(name: str, raw: Any) -> StrategyConfig:
 
     allowed = {
         "mode",
-        "first",
-        "second",
+        "first_depth",
+        "second_depth",
     }
     if set(values) - allowed:
         raise ValueError(f"configuration {name}: invalid LoopSpec options")
-    if "first" not in values:
-        raise ValueError(f"configuration {name}: LoopSpec requires first")
-    first = _positive_int(f"configuration {name}: first", values["first"])
-    second = values.get("second")
-    if second is not None:
-        second = _positive_int(f"configuration {name}: second", second)
-        if second <= first or second % first:
-            raise ValueError(
-                f"configuration {name}: second must be a multiple of first "
-                "and greater than it"
-            )
+    if "first_depth" not in values:
+        raise ValueError(f"configuration {name}: LoopSpec requires first_depth")
+    first_depth = _positive_int(
+        f"configuration {name}: first_depth", values["first_depth"]
+    )
+    second_depth = values.get("second_depth")
+    if second_depth is not None:
+        second_depth = _positive_int(
+            f"configuration {name}: second_depth", second_depth
+        )
     return StrategyConfig(
         name=name,
         mode=mode,
-        first=first,
-        second=second,
+        first_depth=first_depth,
+        second_depth=second_depth,
     )
 
 
@@ -145,8 +141,11 @@ def _read_model(name: str, raw: Any) -> ModelConfig:
     _only_keys(
         f"model {name}",
         values,
-        {"path", "chat", "enable_thinking", "configs"},
+        {"path", "chat", "enable_thinking", "recurrences", "configs"},
     )
+    recurrences = values.get("recurrences")
+    if recurrences is not None:
+        recurrences = _positive_int(f"model {name}: recurrences", recurrences)
     path = _nonempty_string(f"model {name}: path", values.get("path"))
     chat = values.get("chat", False)
     thinking = values.get("enable_thinking", False)
@@ -167,11 +166,11 @@ def _read_model(name: str, raw: Any) -> ModelConfig:
         chat=chat,
         enable_thinking=thinking,
         configurations=configs,
+        recurrences=recurrences,
     )
 
 
 def load_config(path: str | Path = DEFAULT_CONFIG) -> DemoConfig:
-    """Load one demo YAML and validate every advertised model/configuration."""
 
     path = Path(path)
     with path.open() as file:
@@ -261,7 +260,6 @@ def load_config(path: str | Path = DEFAULT_CONFIG) -> DemoConfig:
 
 
 def server_arguments(config: DemoConfig) -> list[str]:
-    """Translate the selected demo profile to the serving CLI."""
 
     model = config.model
     strategy = config.strategy
@@ -270,6 +268,9 @@ def server_arguments(config: DemoConfig) -> list[str]:
         model.path,
         "--host",
         "0.0.0.0",
+        "--dtype",
+        "bfloat16",
+        "--trust-remote-code",
         "--port",
         "30000",
         "--mem-fraction-static",
@@ -282,11 +283,21 @@ def server_arguments(config: DemoConfig) -> list[str]:
         "1",
         "--enable-metrics",
     ]
+    if model.recurrences is not None:
+        import json
+
+        from plugins.recurrent_models.configs import RECURRENCE_KEYS
+
+        model_type = json.loads((Path(model.path) / "config.json").read_text())["model_type"]
+        arguments += [
+            "--json-model-override-args",
+            json.dumps({RECURRENCE_KEYS[model_type]: model.recurrences}),
+        ]
     if strategy.mode == "loopspec":
-        arguments += ["--loopspec", "--first", str(strategy.first)]
-        if strategy.second is not None:
+        arguments += ["--speculative-algorithm", "LOOPSPEC", "--first-depth", str(strategy.first_depth)]
+        if strategy.second_depth is not None:
             arguments += [
-                "--second",
-                str(strategy.second),
+                "--second-depth",
+                str(strategy.second_depth),
             ]
     return arguments

@@ -33,6 +33,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
         --python 3.11 \
         --locked \
         --no-dev \
+        --no-install-project \
         --link-mode copy
 
 RUN --mount=type=cache,target=/root/.cache/uv \
@@ -49,19 +50,13 @@ COPY pyproject.toml uv.lock ./
 # GPU server
 FROM gpu-deps AS server
 
-COPY sglang_recurrent sglang_recurrent
+COPY plugins plugins
 
-ENTRYPOINT ["uv", "run", "--locked", "--no-sync", "--no-dev", "-m", "sglang_recurrent.server"]
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --locked --no-dev --no-editable --reinstall-package pipelined --link-mode copy
+
+ENTRYPOINT ["uv", "run", "--locked", "--no-sync", "--no-dev", "sglang", "serve"]
 CMD ["--model", "models/Ouro-1.4B-Thinking"]
-
-
-# GPU demo
-FROM gpu-deps AS demo
-
-COPY sglang_recurrent sglang_recurrent
-COPY demo demo
-
-ENTRYPOINT ["bash", "demo/run.sh"]
 
 
 # CPU evaluation client
@@ -75,6 +70,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync \
         --locked \
         --only-group eval \
+        --no-install-project \
         --link-mode copy
 
 COPY pyproject.toml uv.lock ./
